@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sudoku Syndicate</title>
+    <style>
+      body {
+        font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+        text-align: center;
+        background-color: #f0f2f5;
+        color: #333;
+        margin: 0;
+        padding: 20px;
+      }
+      h1,
+      h2,
+      h3 {
+        color: #1a1a1a;
+      }
+      #lobby,
+      #game {
+        max-width: 600px;
+        margin: 0 auto;
+        background: white;
+        padding: 30px;
+        border-radius: 12px;
+        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+      }
+      #game {
+        display: none;
+      }
+      input[type="text"],
+      input[type="number"] {
+        padding: 10px;
+        width: 80%;
+        max-width: 250px;
+        margin: 10px 0;
+        border: 1px solid #ccc;
+        border-radius: 6px;
+        font-size: 16px;
+      }
+      button {
+        background-color: #0056b3;
+        color: white;
+        border: none;
+        padding: 10px 20px;
+        font-size: 16px;
+        border-radius: 6px;
+        cursor: pointer;
+        transition: background 0.3s;
+      }
+      button:hover {
+        background-color: #004494;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(9, 35px);
+        gap: 2px;
+        justify-content: center;
+        margin: 20px auto;
+        background: #333;
+        padding: 3px;
+        width: fit-content;
+      }
+      .cell {
+        width: 35px;
+        height: 35px;
+        background: white;
+        font-size: 18px;
+        font-weight: bold;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        user-select: none;
+      }
+      .cell:hover {
+        background: #e9ecef;
+      }
+      .cell.solved {
+        background: #d4edda;
+        color: #155724;
+        cursor: not-allowed;
+      }
+      .cell.selected {
+        background: #cce5ff;
+        border: 2px solid #0056b3;
+        box-sizing: border-box;
+      }
+
+      /* ขีดเส้นแบ่งตาราง 3x3 ให้ดูเหมือน Sudoku */
+      .cell:nth-child(3n) {
+        margin-right: 2px;
+      }
+      .cell:nth-child(9n) {
+        margin-right: 0;
+      }
+      .cell:nth-child(n + 19):nth-child(-n + 27),
+      .cell:nth-child(n + 46):nth-child(-n + 54) {
+        margin-bottom: 2px;
+      }
+
+      .panel {
+        margin-top: 20px;
+        padding: 15px;
+        background: #f8f9fa;
+        border-radius: 8px;
+        border: 1px solid #dee2e6;
+      }
+      .player-list {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        text-align: left;
+      }
+      .player-list li {
+        padding: 8px 0;
+        border-bottom: 1px solid #eee;
+        font-size: 16px;
+      }
+      .log-box {
+        height: 120px;
+        overflow-y: scroll;
+        border: 1px solid #ccc;
+        padding: 10px;
+        margin-top: 20px;
+        background: #fff;
+        text-align: left;
+        font-size: 14px;
+        border-radius: 6px;
+      }
+      .log-box p {
+        margin: 5px 0;
+        border-bottom: 1px dashed #eee;
+        padding-bottom: 5px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="lobby">
+      <h1>🧩 Sudoku Syndicate</h1>
+      <p>ช่วงชิงพื้นที่ตรรกะ</p>
+      <input
+        type="text"
+        id="playerName"
+        placeholder="ใส่ชื่อของคุณ"
+        required
+      /><br />
+      <input
+        type="text"
+        id="roomId"
+        placeholder="รหัสห้อง (เว้นว่างเพื่อสุ่มห้องใหม่)"
+      /><br /><br />
+      <button onclick="joinGame()">เข้าเล่นเกม</button>
+    </div>
+
+    <div id="game">
+      <h2>รหัสห้อง: <span id="displayRoom" style="color: #0056b3"></span></h2>
+
+      <div class="panel">
+        <h3 style="margin-top: 0">👥 ผู้เล่นและคะแนน</h3>
+        <ul id="playerList" class="player-list"></ul>
+      </div>
+
+      <div class="grid" id="sudokuGrid"></div>
+
+      <div class="panel" id="actionPanel" style="display: none">
+        <p style="margin-top: 0; font-weight: bold">
+          📍 พิกัดที่เลือก:
+          <span id="selectedCoords" style="color: #0056b3">ยังไม่ได้เลือก</span>
+        </p>
+        <input
+          type="number"
+          id="answerInput"
+          min="1"
+          max="9"
+          placeholder="ทายตัวเลข 1-9"
+        />
+        <button onclick="claimCell()">ส่งคำตอบ (Claim)</button>
+      </div>
+
+      <div class="log-box" id="logBox"></div>
+    </div>
+
+    <script>
+      let ws;
+      let clientId = Math.random().toString(36).substring(7);
+      let selectedCell = null;
+
+      function joinGame() {
+        const name = document.getElementById("playerName").value;
+        const room = document.getElementById("roomId").value;
+        if (!name) return alert("กรุณาใส่ชื่อของคุณก่อนครับ");
+
+        // ดึง IP ของเครื่องหลักมาต่อกับ WebSocket อัตโนมัติ
+        const host = window.location.hostname || "localhost";
+        ws = new WebSocket(`ws://${host}:8000/ws/${clientId}`);
+
+        ws.onopen = () => {
+          ws.send(
+            JSON.stringify({ action: "join", name: name, room_id: room }),
+          );
+          document.getElementById("lobby").style.display = "none";
+          document.getElementById("game").style.display = "block";
+        };
+
+        ws.onmessage = (event) => {
+          const data = JSON.parse(event.data);
+          if (data.type === "state_update") updateGame(data);
+          if (data.type === "log") addLog(data.msg);
+          if (data.type === "alert") alert(data.msg);
+          if (data.type === "error") {
+            alert(data.msg);
+            location.reload();
+          }
+        };
+
+        ws.onclose = () => {
+          alert("ตัดการเชื่อมต่อจากเซิร์ฟเวอร์");
+          location.reload();
+        };
+      }
+
+      function updateGame(data) {
+        document.getElementById("displayRoom").innerText = data.room_id;
+
+        const pList = document.getElementById("playerList");
+        pList.innerHTML = "";
+        for (const [id, p] of Object.entries(data.players)) {
+          const stunTxt = p.stunned
+            ? " <span style='color:red;'>(😵 Stunned)</span>"
+            : "";
+          // อัปเดตให้โชว์ Lv. และ Total Score
+          pList.innerHTML += `<li><strong>[Lv.${p.level}] ${p.name}</strong> : แมตช์นี้ ${p.score} แต้ม (สะสม ${p.total_score}) ${stunTxt}</li>`;
+        }
+
+        if (data.status === "playing") {
+          document.getElementById("actionPanel").style.display = "block";
+        } else {
+          document.getElementById("actionPanel").style.display = "none";
+        }
+
+        renderGrid(data.grid);
+      }
+
+      function renderGrid(gridData) {
+        const gridEl = document.getElementById("sudokuGrid");
+        gridEl.innerHTML = "";
+        for (let r = 0; r < 9; r++) {
+          for (let c = 0; c < 9; c++) {
+            const key = `${r},${c}`;
+            const cellData = gridData[key];
+            const div = document.createElement("div");
+            div.className = "cell";
+
+            if (cellData.solved) {
+              div.classList.add("solved");
+              div.innerText = cellData.ans;
+              div.title = `ชิงพื้นที่โดย: ${cellData.owner}`;
+            } else {
+              div.onclick = () => selectCell(r, c, div);
+            }
+
+            if (
+              selectedCell &&
+              selectedCell.r === r &&
+              selectedCell.c === c &&
+              !cellData.solved
+            ) {
+              div.classList.add("selected");
+            }
+            gridEl.appendChild(div);
+          }
+        }
+      }
+
+      function selectCell(r, c, el) {
+        selectedCell = { r, c };
+        document.getElementById("selectedCoords").innerText =
+          `แถว ${r + 1}, คอลัมน์ ${c + 1}`;
+        document
+          .querySelectorAll(".cell")
+          .forEach((c) => c.classList.remove("selected"));
+        el.classList.add("selected");
+      }
+
+      function claimCell() {
+        if (!selectedCell) return alert("กรุณาเลือกช่องในตารางก่อนครับ");
+        const val = document.getElementById("answerInput").value;
+        if (!val || val < 1 || val > 9)
+          return alert("กรุณาใส่ตัวเลขระหว่าง 1 ถึง 9");
+
+        ws.send(
+          JSON.stringify({
+            action: "claim",
+            row: selectedCell.r,
+            col: selectedCell.c,
+            value: parseInt(val),
+          }),
+        );
+
+        document.getElementById("answerInput").value = "";
+        selectedCell = null;
+        document.getElementById("selectedCoords").innerText = "รอผลลัพธ์...";
+      }
+
+      function addLog(msg) {
+        const logBox = document.getElementById("logBox");
+        logBox.innerHTML += `<p>${msg}</p>`;
+        logBox.scrollTop = logBox.scrollHeight;
+      }
+    </script>
+  </body>
+</html>

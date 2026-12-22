@@ -1,0 +1,880 @@
+import random
+import math
+import time
+import numpy as np
+import tkinter as tk
+from tkinter import messagebox, ttk, filedialog
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from deap import base, creator, tools
+import sys
+import statistics
+import threading
+import queue
+import pandas as pd
+
+# เพิ่มขีดจำกัด Recursion
+sys.setrecursionlimit(10000)
+
+# ==============================================================================
+# 1. CONFIGURATION GLOBAL
+# ==============================================================================
+class GameConfig:
+    SIZE = 9
+    SUB_SIZE = 3
+    CURRENT_FIXED = None
+    
+    # --- DESIGNER PARAMETERS ---
+    DESIGN_POP_SIZE = 50
+    DESIGN_GENS = 20
+    DESIGN_MUTATION_RATE = 0.2
+    
+    # --- GA PARAMETERS ---
+    GA_POP_SIZE = 600
+    GA_GENS = 1000
+    GA_CROSSOVER_PROB = 0.8
+    GA_MUTATION_PROB = 0.1
+    GA_TOURNAMENT_SIZE = 3
+    GA_ELITE_COUNT = 5
+    GA_CROSSOVER_METHOD = "Uniform Row Swap"
+    GA_MAX_TIME_SEC = 300
+    
+    # --- SA PARAMETERS ---
+    SA_TEMP = 50.0
+    SA_COOLING = 0.99
+    SA_ITER_PER_TEMP = 100
+    SA_MIN_TEMP = 0.1
+    SA_MAX_TIME_SEC = 300
+    
+    # --- HYBRID PARAMETERS ---
+    HYBRID_GENS = 500
+    HYBRID_FREQ = 5
+    HYBRID_STRATEGY = "Elite"
+    HYBRID_SUB_COUNT = 10
+    HYBRID_SA_STEPS = 50
+    HYBRID_SA_TEMP = 20.0
+    HYBRID_SA_COOLING = 0.95
+    HYBRID_MAX_TIME_SEC = 300
+    
+    # --- EXACT PARAMETERS ---
+    EXACT_MAX_TIME_SEC = 300
+
+# ==============================================================================
+# 2. SUDOKU LOGIC & GENERATOR
+# ==============================================================================
+class SudokuGenerator:
+    def __init__(self, size=9):
+        self.size = size
+        self.sub_size = int(math.sqrt(size))
+        self.grid = np.zeros((size, size), dtype=int)
+        self.fill_diagonal_boxes()
+        self.solve_sudoku(self.grid) 
+        self.full_solution = self.grid.copy() 
+        
+    def fill_diagonal_boxes(self):
+        for i in range(0, self.size, self.sub_size):
+            self.fill_box(i, i)
+
+    def fill_box(self, row, col):
+        nums = list(range(1, self.size + 1))
+        random.shuffle(nums)
+        idx = 0
+        for i in range(self.sub_size):
+            for j in range(self.sub_size):
+                self.grid[row + i][col + j] = nums[idx]
+                idx += 1
+
+    def is_safe(self, grid, row, col, num):
+        for x in range(self.size):
+            if grid[row][x] == num or grid[x][col] == num: return False
+        start_row = row - row % self.sub_size
+        start_col = col - col % self.sub_size
+        for i in range(self.sub_size):
+            for j in range(self.sub_size):
+                if grid[start_row + i][start_col + j] == num: return False
+        return True
+
+    def solve_sudoku(self, grid):
+        for i in range(self.size):
+            for j in range(self.size):
+                if grid[i][j] == 0:
+                    for num in range(1, self.size + 1):
+                        if self.is_safe(grid, i, j, num):
+                            grid[i][j] = num
+                            if self.solve_sudoku(grid): return True
+                            grid[i][j] = 0
+                    return False
+        return True
+
+# ==============================================================================
+# 3. CONSTRAINT DESIGNER
+# ==============================================================================
+class ConstraintDesignerGA:
+    def __init__(self, base_grid, counts, size=9):
+        self.grid = base_grid
+        self.size = size
+        self.n_cages, self.n_thermos, self.n_modulos = counts
+        self.total_items = self.n_cages + self.n_thermos + self.n_modulos
+        self.gene_len = self.total_items * 2 
+
+        if not hasattr(creator, "DesignFitnessMax"):
+            creator.create("DesignFitnessMax", base.Fitness, weights=(1.0,))
+            creator.create("DesignIndividual", list, fitness=creator.DesignFitnessMax)
+            
+        self.toolbox = base.Toolbox()
+        self.toolbox.register("attr_coord", random.randint, 0, self.size - 1)
+        self.toolbox.register("individual", tools.initRepeat, creator.DesignIndividual, self.toolbox.attr_coord, n=self.gene_len)
+        self.toolbox.register("population", tools.initRepeat, list, self.toolbox.individual)
+        self.toolbox.register("evaluate", self.eval_layout)
+        self.toolbox.register("mate", tools.cxTwoPoint)
+        self.toolbox.register("mutate", tools.mutUniformInt, low=0, up=self.size-1, indpb=GameConfig.DESIGN_MUTATION_RATE)
+        self.toolbox.register("select", tools.selTournament, tournsize=3)
+
+    def eval_layout(self, ind):
+        coords = [(ind[i], ind[i+1]) for i in range(0, len(ind), 2)]
+        score = 0; used = set()
+        for r, c in coords:
+            if (r,c) in used: score -= 50
+            else: used.add((r,c))
+        if len(coords) > 1:
+            for i in range(len(coords)):
+                min_dist = 999
+                for j in range(len(coords)):
+                    if i != j:
+                        dist = abs(coords[i][0] - coords[j][0]) + abs(coords[i][1] - coords[j][1])
+                        if dist < min_dist: min_dist = dist
+                score += min_dist * 10
+        return (score,)
+
+    def run(self):
+        pop = self.toolbox.population(n=GameConfig.DESIGN_POP_SIZE)
+        fits = list(map(self.toolbox.evaluate, pop))
+        for ind, fit in zip(pop, fits): ind.fitness.values = fit
+        
+        for g in range(GameConfig.DESIGN_GENS):
+            offspring = list(map(self.toolbox.clone, self.toolbox.select(pop, len(pop))))
+            for child1, child2 in zip(offspring[::2], offspring[1::2]):
+                if random.random() < 0.5:
+                    self.toolbox.mate(child1, child2); del child1.fitness.values, child2.fitness.values
+            for mutant in offspring:
+                if random.random() < 0.2:
+                    self.toolbox.mutate(mutant); del mutant.fitness.values
+            invalid_ind = [ind for ind in offspring if not ind.fitness.valid]
+            fits = map(self.toolbox.evaluate, invalid_ind)
+            for ind, fit in zip(invalid_ind, fits): ind.fitness.values = fit
+            pop[:] = offspring
+            
+        best_ind = tools.selBest(pop, 1)[0]
+        return self.decode(best_ind)
+
+    def decode(self, ind):
+        coords = [(ind[i], ind[i+1]) for i in range(0, len(ind), 2)]
+        cages, thermos, modulos = [], [], {}
+        visited = np.zeros((self.size, self.size), dtype=bool)
+        colors = ["#FFCCCC", "#CCFFCC", "#CCE5FF", "#FFF0C1", "#E5CCFF", "#F0F0F0", "#FFDDC1", "#C1FFD7"]
+        coord_idx = 0
+        
+        for _ in range(self.n_cages):
+            if coord_idx >= len(coords): break
+            r, c = coords[coord_idx]; coord_idx += 1
+            if not visited[r][c]:
+                current_cage = [(r, c)]; visited[r][c] = True
+                for _ in range(random.randint(1, 3)):
+                    candidates = []
+                    for cr, cc in current_cage:
+                        for dr, dc in [(0,1),(1,0),(0,-1),(-1,0)]:
+                            nr, nc = cr+dr, cc+dc
+                            if 0<=nr<self.size and 0<=nc<self.size and not visited[nr][nc]: candidates.append((nr, nc))
+                    if not candidates: break
+                    nr, nc = random.choice(candidates)
+                    current_cage.append((nr, nc)); visited[nr][nc] = True
+                s = sum(self.grid[x][y] for x,y in current_cage)
+                cages.append((s, current_cage, random.choice(colors)))
+        for _ in range(self.n_thermos):
+            if coord_idx >= len(coords): break
+            r, c = coords[coord_idx]; coord_idx += 1
+            path = [(r,c)]; curr_r, curr_c = r, c
+            for _ in range(3):
+                for dr, dc in [(0,1),(1,0),(1,1),(-1,1)]:
+                    nr, nc = curr_r+dr, curr_c+dc
+                    if 0<=nr<self.size and 0<=nc<self.size and self.grid[nr][nc] > self.grid[curr_r][curr_c]:
+                        path.append((nr,nc)); curr_r, curr_c = nr, nc; break
+            if len(path)>1: thermos.append(path)
+        for _ in range(self.n_modulos):
+            if coord_idx >= len(coords): break
+            r, c = coords[coord_idx]; coord_idx += 1
+            if (r,c) not in modulos: modulos[(r,c)] = (2, self.grid[r][c]%2)
+        return cages, thermos, modulos
+
+# ==============================================================================
+# 4. SOLVER ENGINES
+# ==============================================================================
+if not hasattr(creator, "FitnessMin"):
+    creator.create("FitnessMin", base.Fitness, weights=(-1.0,))
+    creator.create("Individual", list, fitness=creator.FitnessMin)
+    
+solver_toolbox = base.Toolbox()
+
+def create_smart_individual():
+    size = GameConfig.SIZE
+    ind = []; grid = GameConfig.CURRENT_FIXED.copy()
+    for r in range(size):
+        existing = set(grid[r]) - {0}
+        missing = list(set(range(1, size + 1)) - existing)
+        random.shuffle(missing)
+        row_vals = []; m_idx = 0
+        for c in range(size):
+            if grid[r][c] != 0: row_vals.append(grid[r][c])
+            else: row_vals.append(missing[m_idx]); m_idx += 1
+        ind.extend(row_vals)
+    return creator.Individual(ind)
+
+def eval_sudoku(individual, cages, thermos, modulos):
+    size = GameConfig.SIZE
+    sub_size = GameConfig.SUB_SIZE
+    grid = np.array(individual).reshape((size, size))
+    penalty = 0
+    # Column check
+    for c in range(size): penalty += (size - len(set(grid[:, c]))) * 100
+    # Box check
+    for r in range(0, size, sub_size):
+        for c in range(0, size, sub_size):
+            box = grid[r:r+sub_size, c:c+sub_size].flatten()
+            penalty += (size - len(set(box))) * 100
+    # Constraints check
+    for target, coords, _ in cages:
+        s = sum(grid[r][c] for r, c in coords)
+        if s != target: penalty += abs(target - s) * 5 + 20
+        if len(set(grid[r][c] for r, c in coords)) != len(coords): penalty += 50
+    for path in thermos:
+        vals = [grid[r][c] for r, c in path]
+        for i in range(len(vals)-1):
+            if vals[i] >= vals[i+1]: penalty += 20
+    for (r,c), (d, rem) in modulos.items():
+        if grid[r][c] % d != rem: penalty += 50
+    return (penalty,)
+
+def smart_mutate(individual, indpb):
+    size = GameConfig.SIZE
+    fixed = GameConfig.CURRENT_FIXED
+    for r in range(size):
+        if random.random() < indpb:
+            mutable = [c for c in range(size) if fixed[r][c] == 0]
+            if len(mutable) >= 2:
+                swaps = 1 if size <=9 else random.randint(1, 3)
+                for _ in range(swaps):
+                    c1, c2 = random.sample(mutable, 2)
+                    i1, i2 = r*size+c1, r*size+c2
+                    individual[i1], individual[i2] = individual[i2], individual[i1]
+    return individual,
+
+def cxUniformRowSwap(ind1, ind2):
+    size = GameConfig.SIZE
+    for r in range(size):
+        if random.random() < 0.5:
+            start, end = r*size, (r+1)*size
+            ind1[start:end], ind2[start:end] = ind2[start:end], ind1[start:end]
+    return ind1, ind2
+
+def apply_sa_local_search(ind, fixed_grid, cages, thermos, modulos, temp, cooling, steps):
+    size = GameConfig.SIZE
+    curr_pen = eval_sudoku(ind, cages, thermos, modulos)[0]
+    mutables = []
+    for r in range(size):
+        cols = [c for c in range(size) if fixed_grid[r][c] == 0]
+        if len(cols) >= 2: mutables.append((r, cols))
+    if not mutables: return
+
+    for _ in range(steps):
+        if curr_pen == 0: break
+        r, cols = random.choice(mutables)
+        c1, c2 = random.sample(cols, 2)
+        i1, i2 = r*size+c1, r*size+c2
+        ind[i1], ind[i2] = ind[i2], ind[i1]
+        new_pen = eval_sudoku(ind, cages, thermos, modulos)[0]
+        delta = new_pen - curr_pen
+        if delta <= 0 or random.random() < math.exp(-delta/temp): curr_pen = new_pen
+        else: ind[i1], ind[i2] = ind[i2], ind[i1] 
+        temp *= cooling
+
+class BacktrackingSolver:
+    def __init__(self, fixed_grid, cages, thermos, modulos, time_limit=300, stop_event=None):
+        self.grid = fixed_grid.copy()
+        self.size = GameConfig.SIZE
+        self.sub_size = GameConfig.SUB_SIZE
+        self.cages, self.thermos, self.modulos = cages, thermos, modulos
+        self.steps = 0
+        self.start_time = time.time()
+        self.time_limit = time_limit
+        self.timed_out = False
+        self.stop_event = stop_event
+
+    def is_valid(self, r, c, num):
+        if num in self.grid[r, :] or num in self.grid[:, c]: return False
+        sr, sc = self.sub_size * (r // self.sub_size), self.sub_size * (c // self.sub_size)
+        if num in self.grid[sr:sr+self.sub_size, sc:sc+self.sub_size]: return False
+        if (r,c) in self.modulos:
+            div, rem = self.modulos[(r,c)]
+            if num % div != rem: return False
+        return True
+
+    def solve(self):
+        self.steps += 1
+        if self.steps % 1000 == 0:
+            if time.time() - self.start_time > self.time_limit:
+                self.timed_out = True
+                return False
+            if self.stop_event and self.stop_event.is_set():
+                self.timed_out = True 
+                return False
+
+        for r in range(self.size):
+            for c in range(self.size):
+                if self.grid[r][c] == 0:
+                    for num in range(1, self.size + 1):
+                        if self.is_valid(r, c, num):
+                            self.grid[r][c] = num
+                            if self.solve(): return True
+                            if self.timed_out: return False 
+                            self.grid[r][c] = 0
+                    return False
+        return True
+
+solver_toolbox.register("individual", create_smart_individual)
+solver_toolbox.register("population", tools.initRepeat, list, solver_toolbox.individual)
+solver_toolbox.register("evaluate", eval_sudoku)
+solver_toolbox.register("mate", cxUniformRowSwap) 
+solver_toolbox.register("mutate", smart_mutate) 
+solver_toolbox.register("select", tools.selTournament, tournsize=3)
+
+# ==============================================================================
+# 5. GUI APPLICATION
+# ==============================================================================
+class ResearchSudokuApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Sudoku Research: Batch Processing & Analytics")
+        self.root.geometry("1480x950")
+        
+        self.cages, self.thermos, self.modulos = [], [], {}
+        self.fixed_grid = None; self.full_solution = None
+        self.plot_lines = {}; self.results_store = {}
+        self.history_data = [] 
+        self.is_running = False
+        
+        # Batch Run Variables
+        self.batch_total = 0
+        self.batch_current = 0
+        
+        self.msg_queue = queue.Queue()
+        self.stop_event = threading.Event()
+        self.solve_thread = None
+        
+        self.setup_layout()
+        self.update_presets()
+        self.on_generate()
+
+    def setup_layout(self):
+        left = tk.Frame(self.root, width=450, bg="#f0f0f0", padx=10, pady=10); left.pack(side=tk.LEFT, fill=tk.Y)
+        
+        # --- CONFIG ---
+        tk.Label(left, text="1. Problem Config", bg="#f0f0f0", font="Arial 11 bold").pack(anchor="w", pady=(0, 5))
+        
+        frm_basic = tk.Frame(left, bg="#f0f0f0"); frm_basic.pack(fill=tk.X)
+        tk.Label(frm_basic, text="Size:", bg="#f0f0f0").pack(side=tk.LEFT)
+        self.size_var = tk.StringVar(value="9x9")
+        size_combo = ttk.Combobox(frm_basic, textvariable=self.size_var, values=["9x9", "16x16", "25x25"], state="readonly", width=7)
+        size_combo.pack(side=tk.LEFT, padx=5); size_combo.bind("<<ComboboxSelected>>", self.update_presets)
+        
+        tk.Label(frm_basic, text="Preset:", bg="#f0f0f0").pack(side=tk.LEFT, padx=(10,0))
+        self.diff_var = tk.StringVar(value="Easy")
+        for d in ["Easy", "Medium", "Hard"]: 
+            tk.Radiobutton(frm_basic, text=d[0], variable=self.diff_var, value=d, bg="#f0f0f0", command=self.update_presets).pack(side=tk.LEFT)
+
+        frm_cons = tk.LabelFrame(left, text="Constraints", bg="#fff", font="Arial 9 bold", padx=5, pady=5)
+        frm_cons.pack(fill=tk.X, pady=5)
+        tk.Label(frm_cons, text="Cages:", bg="#fff").grid(row=0, column=0, sticky="e")
+        self.spin_cages = tk.Spinbox(frm_cons, from_=0, to=150, width=5); self.spin_cages.grid(row=0, column=1)
+        tk.Label(frm_cons, text="Thermos:", bg="#fff").grid(row=0, column=2, sticky="e", padx=(10,0))
+        self.spin_thermos = tk.Spinbox(frm_cons, from_=0, to=80, width=5); self.spin_thermos.grid(row=0, column=3)
+        tk.Label(frm_cons, text="Modulos:", bg="#fff").grid(row=0, column=4, sticky="e", padx=(10,0))
+        self.spin_modulos = tk.Spinbox(frm_cons, from_=0, to=80, width=5); self.spin_modulos.grid(row=0, column=5)
+
+        tk.Button(left, text="🎲 Generate Grid", command=self.on_generate, bg="#2196F3", fg="white", font="Arial 10 bold").pack(fill=tk.X, pady=5)
+        tk.Button(left, text="👁️ Show Solution", command=self.pop_up_solution, bg="#FF9800", fg="white").pack(fill=tk.X, pady=2)
+
+        # --- ALGO PARAMS ---
+        self.nb = ttk.Notebook(left); self.nb.pack(fill=tk.X, pady=5)
+        
+        # GA Tab
+        tab_ga = tk.Frame(self.nb, bg="#e0f2f1", padx=10, pady=5); self.nb.add(tab_ga, text=" GA ")
+        tk.Label(tab_ga, text="Pop Size (N):", bg="#e0f2f1").grid(row=0, column=0, sticky="e"); self.ent_ga_pop = tk.Entry(tab_ga, width=8); self.ent_ga_pop.insert(0,"600"); self.ent_ga_pop.grid(row=0, column=1)
+        tk.Label(tab_ga, text="Max Gens:", bg="#e0f2f1").grid(row=0, column=2, sticky="e"); self.ent_ga_gen = tk.Entry(tab_ga, width=8); self.ent_ga_gen.insert(0,"1000"); self.ent_ga_gen.grid(row=0, column=3)
+        tk.Label(tab_ga, text="Prob Cross (Pc):", bg="#e0f2f1").grid(row=1, column=0, sticky="e"); self.ent_ga_pc = tk.Entry(tab_ga, width=8); self.ent_ga_pc.insert(0,"0.8"); self.ent_ga_pc.grid(row=1, column=1)
+        tk.Label(tab_ga, text="Prob Mut (Pm):", bg="#e0f2f1").grid(row=1, column=2, sticky="e"); self.ent_ga_pm = tk.Entry(tab_ga, width=8); self.ent_ga_pm.insert(0,"0.1"); self.ent_ga_pm.grid(row=1, column=3)
+        tk.Label(tab_ga, text="Tourn Size:", bg="#e0f2f1").grid(row=2, column=0, sticky="e"); self.ent_ga_tourn = tk.Entry(tab_ga, width=8); self.ent_ga_tourn.insert(0,"3"); self.ent_ga_tourn.grid(row=2, column=1)
+        tk.Label(tab_ga, text="Elite Count:", bg="#e0f2f1").grid(row=2, column=2, sticky="e"); self.ent_ga_elite = tk.Entry(tab_ga, width=8); self.ent_ga_elite.insert(0,"5"); self.ent_ga_elite.grid(row=2, column=3)
+        tk.Label(tab_ga, text="Time Limit (s):", bg="#e0f2f1").grid(row=3, column=0, sticky="e"); self.ent_ga_time = tk.Entry(tab_ga, width=8); self.ent_ga_time.insert(0,"300"); self.ent_ga_time.grid(row=3, column=1)
+
+        # SA Tab
+        tab_sa = tk.Frame(self.nb, bg="#e3f2fd", padx=10, pady=5); self.nb.add(tab_sa, text=" SA ")
+        tk.Label(tab_sa, text="Init Temp (T0):", bg="#e3f2fd").grid(row=0, column=0, sticky="e"); self.ent_sa_t0 = tk.Entry(tab_sa, width=8); self.ent_sa_t0.insert(0,"50.0"); self.ent_sa_t0.grid(row=0, column=1)
+        tk.Label(tab_sa, text="Cooling (α):", bg="#e3f2fd").grid(row=0, column=2, sticky="e"); self.ent_sa_alpha = tk.Entry(tab_sa, width=8); self.ent_sa_alpha.insert(0,"0.99"); self.ent_sa_alpha.grid(row=0, column=3)
+        tk.Label(tab_sa, text="Iter/Temp (L):", bg="#e3f2fd").grid(row=1, column=0, sticky="e"); self.ent_sa_iter = tk.Entry(tab_sa, width=8); self.ent_sa_iter.insert(0,"100"); self.ent_sa_iter.grid(row=1, column=1)
+        tk.Label(tab_sa, text="Min Temp:", bg="#e3f2fd").grid(row=1, column=2, sticky="e"); self.ent_sa_min = tk.Entry(tab_sa, width=8); self.ent_sa_min.insert(0,"0.1"); self.ent_sa_min.grid(row=1, column=3)
+        tk.Label(tab_sa, text="Time Limit (s):", bg="#e3f2fd").grid(row=2, column=0, sticky="e"); self.ent_sa_time = tk.Entry(tab_sa, width=8); self.ent_sa_time.insert(0,"300"); self.ent_sa_time.grid(row=2, column=1)
+
+        # Hybrid Tab
+        tab_hy = tk.Frame(self.nb, bg="#f3e5f5", padx=10, pady=5); self.nb.add(tab_hy, text=" Hybrid ")
+        tk.Label(tab_hy, text="Local Search Freq:", bg="#f3e5f5").grid(row=0, column=0, sticky="e"); self.ent_hy_freq = tk.Entry(tab_hy, width=8); self.ent_hy_freq.insert(0,"5"); self.ent_hy_freq.grid(row=0, column=1)
+        tk.Label(tab_hy, text="(gens)", bg="#f3e5f5").grid(row=0, column=2, sticky="w")
+        tk.Label(tab_hy, text="Select Strategy:", bg="#f3e5f5").grid(row=1, column=0, sticky="e"); self.combo_hy_strat = ttk.Combobox(tab_hy, values=["Elite", "Random", "All"], width=8); self.combo_hy_strat.set("Elite"); self.combo_hy_strat.grid(row=1, column=1)
+        tk.Label(tab_hy, text="Subject Count:", bg="#f3e5f5").grid(row=2, column=0, sticky="e"); self.ent_hy_count = tk.Entry(tab_hy, width=8); self.ent_hy_count.insert(0,"10"); self.ent_hy_count.grid(row=2, column=1)
+        tk.Label(tab_hy, text="Intensity (Steps):", bg="#f3e5f5").grid(row=3, column=0, sticky="e"); self.ent_hy_steps = tk.Entry(tab_hy, width=8); self.ent_hy_steps.insert(0,"50"); self.ent_hy_steps.grid(row=3, column=1)
+        tk.Label(tab_hy, text="Max Gens:", bg="#f3e5f5").grid(row=4, column=0, sticky="e"); self.ent_hy_gen = tk.Entry(tab_hy, width=8); self.ent_hy_gen.insert(0,"500"); self.ent_hy_gen.grid(row=4, column=1)
+        tk.Label(tab_hy, text="Time Limit (s):", bg="#f3e5f5").grid(row=5, column=0, sticky="e"); self.ent_hy_time = tk.Entry(tab_hy, width=8); self.ent_hy_time.insert(0,"300"); self.ent_hy_time.grid(row=5, column=1)
+
+        # Exact Tab
+        tab_ex = tk.Frame(self.nb, bg="#fbe9e7", padx=10, pady=5); self.nb.add(tab_ex, text=" Exact ")
+        tk.Label(tab_ex, text="Max Time (s):", bg="#fbe9e7").grid(row=0, column=0); self.ent_ex_time = tk.Entry(tab_ex, width=10); self.ent_ex_time.insert(0, "300"); self.ent_ex_time.grid(row=0, column=1)
+
+        # --- ACTIONS ---
+        frm_solve = tk.Frame(left, bg="#f0f0f0"); frm_solve.pack(fill=tk.X, pady=5)
+        
+        # --- NEW: BATCH SETTINGS ---
+        frm_batch = tk.Frame(frm_solve, bg="#f0f0f0"); frm_batch.pack(fill=tk.X, pady=(0, 5))
+        tk.Label(frm_batch, text="Batch Runs:", bg="#f0f0f0", font="Arial 9 bold").pack(side=tk.LEFT)
+        self.ent_batch_runs = tk.Spinbox(frm_batch, from_=1, to=100, width=5); self.ent_batch_runs.pack(side=tk.LEFT, padx=5)
+        self.ent_batch_runs.delete(0, "end"); self.ent_batch_runs.insert(0, "1")
+
+        # Run Buttons (Trigger Batch Logic)
+        tk.Button(frm_solve, text="Run Genetic Algorithm", command=lambda: self.init_batch_run("GA"), bg="#E91E63", fg="white").pack(fill=tk.X, pady=1)
+        tk.Button(frm_solve, text="Run Simulated Annealing", command=lambda: self.init_batch_run("SA"), bg="#3F51B5", fg="white").pack(fill=tk.X, pady=1)
+        tk.Button(frm_solve, text="Run Hybrid (Memetic)", command=lambda: self.init_batch_run("Hybrid"), bg="#4CAF50", fg="white", font="Arial 10 bold").pack(fill=tk.X, pady=1)
+        tk.Button(frm_solve, text="Run Exact Solver", command=lambda: self.init_batch_run("Exact"), bg="#9C27B0", fg="white").pack(fill=tk.X, pady=1)
+        
+        self.btn_stop = tk.Button(frm_solve, text="⛔ STOP", command=self.stop_solver, bg="#D32F2F", fg="white", state="disabled")
+        self.btn_stop.pack(fill=tk.X, pady=(5,1))
+        
+        frm_manage = tk.Frame(left, bg="#f0f0f0")
+        frm_manage.pack(fill=tk.X, pady=(5, 5))
+        tk.Button(frm_manage, text="🧹 Clear", command=self.clear_history, bg="#607D8B", fg="white").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+        tk.Button(frm_manage, text="💾 Save Excel", command=self.save_to_excel, bg="#009688", fg="white").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 0))
+
+        tk.Button(left, text="📊 Analyze & Report", command=self.show_analysis_report, bg="#FF9800", fg="white", font="Arial 11 bold").pack(fill=tk.X, pady=(5,5))
+
+        self.lbl_status = tk.Label(left, text="Ready", bg="#f0f0f0", fg="gray", font=("Arial", 10))
+        self.lbl_status.pack(pady=2)
+        self.lbl_accuracy = tk.Label(left, text="", bg="#f0f0f0", fg="black", font=("Arial", 10, "bold"))
+        self.lbl_accuracy.pack(pady=1)
+
+        self.fig, self.ax = plt.subplots(figsize=(5, 2.0), dpi=100); self.ax.set_title("Optimization Progress"); 
+        self.canvas_plot = FigureCanvasTkAgg(self.fig, master=left); self.canvas_plot.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        
+        self.tree = ttk.Treeview(left, columns=("Algo", "Pen", "Gens", "Time", "Status", "Acc", "Errors"), show='headings', height=6)
+        self.tree.heading("Algo", text="Algo"); self.tree.column("Algo", width=80) # Widen for Run ID
+        self.tree.heading("Pen", text="Pen"); self.tree.column("Pen", width=40)
+        self.tree.heading("Gens", text="Gen"); self.tree.column("Gens", width=40)
+        self.tree.heading("Time", text="Time"); self.tree.column("Time", width=50)
+        self.tree.heading("Status", text="Status"); self.tree.column("Status", width=60)
+        self.tree.heading("Acc", text="Acc %"); self.tree.column("Acc", width=50) 
+        self.tree.heading("Errors", text="Err"); self.tree.column("Errors", width=40) 
+        self.tree.pack(fill=tk.X, pady=5)
+        self.tree.bind("<<TreeviewSelect>>", self.on_result_select)
+
+        right = tk.Frame(self.root, bg="white", padx=10, pady=10); right.pack(side=tk.RIGHT, expand=True, fill=tk.BOTH)
+        self.canvas = tk.Canvas(right, bg="white"); self.canvas.pack(anchor="center", expand=True)
+
+    def update_presets(self, event=None):
+        size_str = self.size_var.get(); size = int(size_str.split('x')[0])
+        GameConfig.SIZE = size; GameConfig.SUB_SIZE = int(math.sqrt(size))
+        diff = self.diff_var.get(); scale = size / 9.0
+        if diff == "Easy": c, t, m = 10, 3, 3
+        elif diff == "Medium": c, t, m = 15, 5, 5
+        else: c, t, m = 20, 7, 7
+        self.spin_cages.delete(0, "end"); self.spin_cages.insert(0, int(c*scale))
+        self.spin_thermos.delete(0, "end"); self.spin_thermos.insert(0, int(t*scale))
+        self.spin_modulos.delete(0, "end"); self.spin_modulos.insert(0, int(m*scale))
+
+    def update_params_from_gui(self):
+        try:
+            # GA Params
+            GameConfig.GA_POP_SIZE = int(self.ent_ga_pop.get())
+            GameConfig.GA_GENS = int(self.ent_ga_gen.get())
+            GameConfig.GA_CROSSOVER_PROB = float(self.ent_ga_pc.get())
+            GameConfig.GA_MUTATION_PROB = float(self.ent_ga_pm.get())
+            GameConfig.GA_TOURNAMENT_SIZE = int(self.ent_ga_tourn.get())
+            GameConfig.GA_ELITE_COUNT = int(self.ent_ga_elite.get())
+            GameConfig.GA_MAX_TIME_SEC = int(self.ent_ga_time.get())
+            
+            # SA Params
+            GameConfig.SA_TEMP = float(self.ent_sa_t0.get())
+            GameConfig.SA_COOLING = float(self.ent_sa_alpha.get())
+            GameConfig.SA_ITER_PER_TEMP = int(self.ent_sa_iter.get())
+            GameConfig.SA_MIN_TEMP = float(self.ent_sa_min.get())
+            GameConfig.SA_MAX_TIME_SEC = int(self.ent_sa_time.get())
+            
+            # Hybrid Params
+            GameConfig.HYBRID_FREQ = int(self.ent_hy_freq.get())
+            GameConfig.HYBRID_STRATEGY = self.combo_hy_strat.get()
+            GameConfig.HYBRID_SUB_COUNT = int(self.ent_hy_count.get())
+            GameConfig.HYBRID_SA_STEPS = int(self.ent_hy_steps.get())
+            GameConfig.HYBRID_GENS = int(self.ent_hy_gen.get())
+            GameConfig.HYBRID_MAX_TIME_SEC = int(self.ent_hy_time.get())
+            
+            GameConfig.EXACT_MAX_TIME_SEC = int(self.ent_ex_time.get())
+        except ValueError: messagebox.showerror("Error", "Invalid Parameter Input"); return False
+        return True
+
+    def on_generate(self):
+        if self.is_running: return
+        if not self.update_params_from_gui(): return
+        size = GameConfig.SIZE; self.base_gen = SudokuGenerator(size=size); self.full_solution = self.base_gen.full_solution
+        try: counts = (int(self.spin_cages.get()), int(self.spin_thermos.get()), int(self.spin_modulos.get()))
+        except: return
+        self.lbl_status.config(text=f"Designing...", fg="orange"); self.root.update()
+        
+        designer = ConstraintDesignerGA(self.full_solution, counts=counts, size=size)
+        self.cages, self.thermos, self.modulos = designer.run()
+        
+        diff = self.diff_var.get(); clue_ratio = 0.35 if diff == "Easy" else 0.25 
+        mask = np.random.choice([True, False], size=(size,size), p=[clue_ratio, 1-clue_ratio])
+        self.fixed_grid = np.where(mask, self.full_solution, 0); GameConfig.CURRENT_FIXED = self.fixed_grid
+        self.ax.clear(); self.ax.grid(True); self.plot_lines = {}; self.results_store = {}
+        self.canvas_plot.draw()
+        self.draw_grid(self.fixed_grid); self.lbl_status.config(text=f"Generated {size}x{size} Puzzle.", fg="black")
+        self.lbl_accuracy.config(text="") 
+
+    def calculate_metrics(self, grid_to_check):
+        if self.full_solution is None: return 0, 0.0
+        errors = 0
+        total_cells = GameConfig.SIZE * GameConfig.SIZE
+        for r in range(GameConfig.SIZE):
+            for c in range(GameConfig.SIZE):
+                val = grid_to_check[r][c]
+                if val != self.full_solution[r][c]: errors += 1
+        accuracy = ((total_cells - errors) / total_cells) * 100.0
+        return errors, accuracy
+
+    def draw_grid(self, grid_to_show):
+        self.canvas.delete("all")
+        size = GameConfig.SIZE; sub_size = GameConfig.SUB_SIZE
+        screen_size = 650; cell_s = screen_size // size; margin = 10
+        width = cell_s * size + 2 * margin; self.canvas.config(width=width, height=width)
+        
+        # Cages
+        for t, path, col in self.cages:
+            for r,c in path: x,y = margin+c*cell_s, margin+r*cell_s; self.canvas.create_rectangle(x,y,x+cell_s,y+cell_s, fill=col, outline="white")
+            r0, c0 = path[0]; self.canvas.create_text(margin+c0*cell_s+2, margin+r0*cell_s+2, text=str(t), anchor="nw", font=("Arial", max(6, int(cell_s/4)), "bold"))
+        
+        # Grid Lines
+        for i in range(size + 1):
+            p = margin + i * cell_s; w = 3 if i % sub_size == 0 else 1
+            self.canvas.create_line(p, margin, p, margin+size*cell_s, width=w); self.canvas.create_line(margin, p, margin+size*cell_s, p, width=w)
+        
+        # Thermos
+        for path in self.thermos:
+            pts = []; 
+            for r,c in path: pts.extend([margin+c*cell_s+cell_s/2, margin+r*cell_s+cell_s/2])
+            self.canvas.create_line(pts, fill="#555", width=max(2, cell_s//6), capstyle=tk.ROUND, joinstyle=tk.ROUND)
+            if path: r0, c0 = path[0]; bx, by = margin+c0*cell_s+cell_s/2, margin+r0*cell_s+cell_s/2; br = cell_s//3.5; self.canvas.create_oval(bx-br, by-br, bx+br, by+br, fill="#555", outline="#555")
+        
+        # --- Modulos (Odd/Even) Visual ---
+        for (r, c), (div, rem) in self.modulos.items():
+            x, y = margin + c * cell_s, margin + r * cell_s
+            self.canvas.create_oval(x+cell_s-20, y+2, x+cell_s-2, y+20, fill="#E0E0E0", outline="#999")
+            txt = "O" if rem == 1 else "E" # Odd / Even
+            self.canvas.create_text(x+cell_s-11, y+11, text=txt, font=("Arial", 8, "bold"), fill="#555")
+
+        # Numbers
+        for r in range(size):
+            for c in range(size):
+                val = grid_to_show[r][c]
+                if val != 0:
+                    if self.fixed_grid[r][c] != 0:
+                        color = "black"; weight = "bold"
+                    else:
+                        if self.full_solution is not None and val != self.full_solution[r][c]:
+                            color = "red"; weight = "bold"
+                        else:
+                            color = "#0044CC"; weight = "normal"
+                    self.canvas.create_text(margin+c*cell_s+cell_s/2, margin+r*cell_s+cell_s/2, 
+                                          text=str(val), font=("Arial", max(8, int(cell_s/2)), weight), fill=color)
+
+    def clear_history(self):
+        if not self.history_data: return
+        if messagebox.askyesno("Confirm", "Are you sure you want to clear all run history?"):
+            self.history_data = []
+            self.results_store = {}
+            for item in self.tree.get_children(): self.tree.delete(item)
+            self.ax.clear(); self.ax.grid(True); self.canvas_plot.draw()
+            self.plot_lines = {}
+            self.lbl_accuracy.config(text="")
+            self.lbl_status.config(text="History Cleared.")
+
+    def save_to_excel(self):
+        if not self.history_data: messagebox.showwarning("Warning", "No data to save."); return
+        file_path = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")])
+        if not file_path: return
+        try:
+            df = pd.DataFrame(self.history_data)
+            cols = ["Algo", "Size", "Config", "Time", "Gens", "Penalty", "Status", "Accuracy", "Errors"]
+            valid_cols = [c for c in cols if c in df.columns]
+            df = df[valid_cols]
+            df.to_excel(file_path, index=False)
+            messagebox.showinfo("Success", f"Data saved successfully to:\n{file_path}")
+        except Exception as e: messagebox.showerror("Error", f"Failed to save file:\n{str(e)}")
+
+    # --- NEW: BATCH Logic Wrapper ---
+    def init_batch_run(self, algo_type):
+        if self.is_running: return
+        try:
+            runs = int(self.ent_batch_runs.get())
+            if runs < 1: raise ValueError
+        except: messagebox.showerror("Error", "Invalid number of runs."); return
+        
+        self.batch_total = runs
+        self.batch_current = 1
+        # Clear graph only on first run of a batch to avoid mess, 
+        # or clear it if user wants fresh start. Let's clear for fresh start of batch.
+        self.ax.clear(); self.ax.grid(True); self.plot_lines = {}; self.canvas_plot.draw()
+        
+        self.start_solver_thread(algo_type)
+
+    def start_solver_thread(self, algo_type):
+        if self.is_running and self.batch_current == 1: return # Prevent double click on first run
+        if not self.update_params_from_gui(): return
+        
+        self.is_running = True
+        self.btn_stop.config(state="normal")
+        self.stop_event.clear()
+        
+        solver_toolbox.register("evaluate", eval_sudoku, cages=self.cages, thermos=self.thermos, modulos=self.modulos)
+        solver_toolbox.register("mate", cxUniformRowSwap)
+        solver_toolbox.register("select", tools.selTournament, tournsize=GameConfig.GA_TOURNAMENT_SIZE)
+
+        status_text = f"Running {algo_type} (Run {self.batch_current}/{self.batch_total})..."
+        self.lbl_status.config(text=status_text, fg="blue")
+        self.lbl_accuracy.config(text="")
+        self.start_time = time.time(); self.history = []
+        
+        self.solve_thread = threading.Thread(target=self.run_solver_logic, args=(algo_type,))
+        self.solve_thread.daemon = True
+        self.solve_thread.start()
+        self.root.after(100, self.check_queue)
+
+    def stop_solver(self):
+        if self.is_running:
+            self.stop_event.set()
+            self.batch_current = self.batch_total + 1 # Force stop batch
+            self.lbl_status.config(text="Stopping...", fg="red")
+
+    def check_queue(self):
+        try:
+            while True:
+                msg = self.msg_queue.get_nowait()
+                msg_type = msg[0]
+                if msg_type == "UPDATE":
+                    _, gen, pen, grid = msg
+                    errs, acc = self.calculate_metrics(grid)
+                    self.lbl_status.config(text=f"Run {self.batch_current}/{self.batch_total} | Gen: {gen} | Pen: {pen:.0f}")
+                    self.lbl_accuracy.config(text=f"Errors: {errs} | Accuracy: {acc:.2f}%", fg="red" if errs > 0 else "green")
+                    if len(self.history) == 0 or pen != self.history[-1]:
+                        self.history.append(pen)
+                        # Use unique label for each run in batch
+                        plot_label = f"{self.current_algo} ({self.batch_current})"
+                        self.update_plot(plot_label, self.history, self.current_color)
+                    if gen % 2 == 0: self.draw_grid(grid)
+                elif msg_type == "FINISH":
+                    _, status, final_grid, pen, gens, dur = msg
+                    self.finalize_run(self.current_algo, status, final_grid, pen, gens, dur)
+                    return
+        except queue.Empty: pass
+        if self.is_running: self.root.after(100, self.check_queue)
+
+    def run_solver_logic(self, algo_type):
+        self.current_algo = algo_type
+        self.current_color = "green" if algo_type == "Hybrid" else ("blue" if algo_type == "SA" else ("purple" if algo_type == "Exact" else "red"))
+        
+        if algo_type == "Exact":
+            solver = BacktrackingSolver(self.fixed_grid, self.cages, self.thermos, self.modulos, 
+                                        time_limit=GameConfig.EXACT_MAX_TIME_SEC, stop_event=self.stop_event)
+            success = solver.solve()
+            dur = time.time() - self.start_time
+            status = "Success" if success else ("Stopped" if self.stop_event.is_set() else ("Timeout" if solver.timed_out else "Impossible"))
+            pen = 0 if success else -1
+            self.msg_queue.put(("FINISH", status, solver.grid, pen, 0, dur))
+            return
+
+        limit = GameConfig.HYBRID_MAX_TIME_SEC if algo_type == "Hybrid" else (GameConfig.SA_MAX_TIME_SEC if algo_type == "SA" else GameConfig.GA_MAX_TIME_SEC)
+        max_gens = GameConfig.HYBRID_GENS if algo_type == "Hybrid" else GameConfig.GA_GENS
+
+        if algo_type == "SA":
+            current_ind = create_smart_individual()
+            current_pen = solver_toolbox.evaluate(current_ind)[0]
+            temp = GameConfig.SA_TEMP
+            gen = 0
+            while not self.stop_event.is_set():
+                if time.time() - self.start_time > limit:
+                     self.msg_queue.put(("FINISH", "Timeout (Time)", np.array(current_ind).reshape((GameConfig.SIZE, GameConfig.SIZE)), current_pen, gen, limit)); return
+                if temp < GameConfig.SA_MIN_TEMP:
+                     self.msg_queue.put(("FINISH", "MinTemp", np.array(current_ind).reshape((GameConfig.SIZE, GameConfig.SIZE)), current_pen, gen, time.time()-self.start_time)); return
+
+                for _ in range(GameConfig.SA_ITER_PER_TEMP):
+                    if self.stop_event.is_set(): break
+                    if current_pen == 0: break
+                    size = GameConfig.SIZE; r = random.randint(0, size-1)
+                    cols = [c for c in range(size) if self.fixed_grid[r][c] == 0]
+                    if len(cols) < 2: continue
+                    c1, c2 = random.sample(cols, 2)
+                    i1, i2 = r*size+c1, r*size+c2
+                    current_ind[i1], current_ind[i2] = current_ind[i2], current_ind[i1]
+                    new_pen = solver_toolbox.evaluate(current_ind)[0]
+                    delta = new_pen - current_pen
+                    if delta <= 0 or random.random() < math.exp(-delta/temp): current_pen = new_pen
+                    else: current_ind[i1], current_ind[i2] = current_ind[i2], current_ind[i1] 
+                
+                temp *= GameConfig.SA_COOLING
+                gen += 1
+                grid_display = np.array(current_ind).reshape((GameConfig.SIZE, GameConfig.SIZE))
+                self.msg_queue.put(("UPDATE", gen, current_pen, grid_display))
+                if current_pen == 0:
+                    self.msg_queue.put(("FINISH", "Success", grid_display, 0, gen, time.time() - self.start_time)); return
+            self.msg_queue.put(("FINISH", "Stopped", grid_display, current_pen, gen, time.time() - self.start_time))
+            return
+
+        else: # GA & Hybrid
+            pop = solver_toolbox.population(n=GameConfig.GA_POP_SIZE)
+            fits = list(map(solver_toolbox.evaluate, pop))
+            for ind, fit in zip(pop, fits): ind.fitness.values = fit
+            gen = 0
+            while not self.stop_event.is_set():
+                if time.time() - self.start_time > limit:
+                     best_curr = min(pop, key=lambda x: x.fitness.values[0])
+                     self.msg_queue.put(("FINISH", "Timeout (Time)", np.array(best_curr).reshape((GameConfig.SIZE, GameConfig.SIZE)), best_curr.fitness.values[0], gen, limit)); return
+
+                pop.sort(key=lambda x: x.fitness.values[0])
+                elites = [solver_toolbox.clone(ind) for ind in pop[:GameConfig.GA_ELITE_COUNT]]
+                offspring = list(map(solver_toolbox.clone, solver_toolbox.select(pop, len(pop) - GameConfig.GA_ELITE_COUNT)))
+                for child1, child2 in zip(offspring[::2], offspring[1::2]):
+                    if random.random() < GameConfig.GA_CROSSOVER_PROB: solver_toolbox.mate(child1, child2); del child1.fitness.values, child2.fitness.values
+                for mutant in offspring:
+                    if random.random() < GameConfig.GA_MUTATION_PROB: solver_toolbox.mutate(mutant, indpb=0.2); del mutant.fitness.values
+                
+                if algo_type == "Hybrid" and gen % GameConfig.HYBRID_FREQ == 0:
+                    valid_offspring = [ind for ind in offspring]
+                    if GameConfig.HYBRID_STRATEGY == "Elite":
+                        invalids = [ind for ind in valid_offspring if not ind.fitness.valid]
+                        for ind, fit in zip(invalids, map(solver_toolbox.evaluate, invalids)): ind.fitness.values = fit
+                        valid_offspring.sort(key=lambda x: x.fitness.values[0])
+                        candidates = valid_offspring[:GameConfig.HYBRID_SUB_COUNT]
+                    elif GameConfig.HYBRID_STRATEGY == "Random":
+                        candidates = random.sample(valid_offspring, min(len(valid_offspring), GameConfig.HYBRID_SUB_COUNT))
+                    else: candidates = valid_offspring
+
+                    for cand in candidates:
+                         apply_sa_local_search(cand, self.fixed_grid, self.cages, self.thermos, self.modulos,
+                                              GameConfig.HYBRID_SA_TEMP, GameConfig.HYBRID_SA_COOLING, GameConfig.HYBRID_SA_STEPS)
+                         del cand.fitness.values
+                
+                invalid_ind = [ind for ind in offspring if not ind.fitness.valid]
+                for ind, fit in zip(invalid_ind, map(solver_toolbox.evaluate, invalid_ind)): ind.fitness.values = fit
+                pop[:] = elites + offspring
+                best_ind = min(pop, key=lambda x: x.fitness.values[0])
+                best_pen = best_ind.fitness.values[0]
+                grid_display = np.array(best_ind).reshape((GameConfig.SIZE, GameConfig.SIZE))
+                self.msg_queue.put(("UPDATE", gen, best_pen, grid_display))
+                
+                if best_pen == 0: self.msg_queue.put(("FINISH", "Success", grid_display, 0, gen, time.time() - self.start_time)); return
+                if gen >= max_gens: self.msg_queue.put(("FINISH", "MaxGen", grid_display, best_pen, gen, time.time() - self.start_time)); return
+                gen += 1
+            
+            self.msg_queue.put(("FINISH", "Stopped", grid_display, best_pen, gen, time.time() - self.start_time))
+
+    def get_best_grid(self, algo, loc):
+        if algo == "SA": return np.array(loc['current_ind']).reshape((GameConfig.SIZE, GameConfig.SIZE))
+        best = min(loc['pop'], key=lambda x: x.fitness.values[0])
+        return np.array(best).reshape((GameConfig.SIZE, GameConfig.SIZE))
+
+    def get_best_pen(self, algo, loc):
+        if algo == "SA": return loc['current_pen']
+        return min(loc['pop'], key=lambda x: x.fitness.values[0]).fitness.values[0]
+
+    def finalize_run(self, label, status, final_grid, penalty, gens, dur):
+        self.is_running = False
+        color = "green" if label == "Hybrid" else ("blue" if label == "SA" else "red")
+        self.draw_grid(final_grid)
+        self.update_plot(f"{label} ({self.batch_current})", self.history, color)
+        
+        errs, acc = self.calculate_metrics(final_grid)
+        self.lbl_accuracy.config(text=f"Final: {errs} Errors | Accuracy: {acc:.2f}%", fg="black")
+        
+        config_str = f"{GameConfig.SIZE}x{GameConfig.SIZE} | {self.diff_var.get()}"
+        run_data = {
+            "Algo": f"{label} (Run {self.batch_current})", "Size": GameConfig.SIZE, "Config": config_str,
+            "Time": dur, "Gens": gens, "Penalty": penalty, "Status": status,
+            "Accuracy": acc, "Errors": errs 
+        }
+        self.history_data.append(run_data)
+        self.tree.insert("", "end", values=(f"{label} #{self.batch_current}", int(penalty), gens, f"{dur:.2f}s", status, f"{acc:.1f}%", errs))
+        item_id = self.tree.get_children()[-1]
+        self.results_store[item_id] = final_grid
+
+        # --- Check for next batch run ---
+        if self.batch_current < self.batch_total and not self.stop_event.is_set():
+            self.batch_current += 1
+            # Auto-restart next run after a short delay
+            self.root.after(500, lambda: self.start_solver_thread(self.current_algo))
+        else:
+            self.btn_stop.config(state="disabled")
+            self.lbl_status.config(text=f"Batch Finished ({self.batch_total} runs).", fg="black")
+
+    def update_plot(self, label, data, color):
+        if label not in self.plot_lines:
+            # Vary line style for batch runs to distinguish them slightly
+            style = "-" if self.batch_current % 2 == 0 else "--"
+            line, = self.ax.plot([], [], label=label, color=color, linestyle=style, alpha=0.7); self.plot_lines[label] = line
+        self.plot_lines[label].set_data(range(len(data)), data)
+        self.ax.relim(); self.ax.autoscale_view(); self.canvas_plot.draw()
+
+    def show_analysis_report(self):
+        if not self.history_data: messagebox.showinfo("Info", "No run history available."); return
+        win = tk.Toplevel(self.root); win.title("Statistical Analysis Report"); win.geometry("800x500")
+        txt = tk.Text(win, font=("Consolas", 10)); txt.pack(fill=tk.BOTH, expand=True)
+        grouped = {}
+        for r in self.history_data:
+            # Group by raw algo name (remove Run #)
+            key = r['Algo'].split(" (Run")[0] 
+            if key not in grouped: grouped[key] = {'times': [], 'pens': [], 'accs': [], 'success': 0, 'count': 0}
+            grouped[key]['times'].append(r['Time']); grouped[key]['pens'].append(r['Penalty'])
+            grouped[key]['accs'].append(r['Accuracy'])
+            grouped[key]['count'] += 1
+            if r['Penalty'] == 0: grouped[key]['success'] += 1
+        
+        report = f"{'ALGORITHM':<15} | {'N':<3} | {'SUCC %':<7} | {'AVG TIME':<10} | {'AVG PEN':<10} | {'AVG ACC %':<10}\n" + "-"*85 + "\n"
+        for algo, stats in grouped.items():
+            n = stats['count']; sr = (stats['success'] / n) * 100
+            avg_t = statistics.mean(stats['times']); avg_p = statistics.mean(stats['pens'])
+            avg_acc = statistics.mean(stats['accs'])
+            std_t = statistics.stdev(stats['times']) if n > 1 else 0
+            report += f"{algo:<15} | {n:<3} | {sr:>6.1f}% | {avg_t:>6.2f}(±{std_t:.1f}) | {avg_p:>10.1f} | {avg_acc:>9.2f}\n"
+        txt.insert(tk.END, report)
+        
+    def on_result_select(self, event):
+        selected = self.tree.selection()
+        if selected:
+            item_id = selected[0]
+            if item_id in self.results_store: self.draw_grid(self.results_store[item_id])
+            
+    def pop_up_solution(self):
+        if self.full_solution is None: return
+        top = tk.Toplevel(self.root); top.title(f"Solution {GameConfig.SIZE}x{GameConfig.SIZE}")
+        text = tk.Text(top, width=60, height=30); text.pack()
+        s = ""
+        for r in range(GameConfig.SIZE):
+            for c in range(GameConfig.SIZE): s += f"{self.full_solution[r][c]:3} "
+            s += "\n"
+        text.insert(tk.END, s)
+
+if __name__ == "__main__":
+    root = tk.Tk(); app = ResearchSudokuApp(root); root.mainloop()
