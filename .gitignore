@@ -1,0 +1,13 @@
+# Python environments and caches
+.venv*/
+__pycache__/
+
+# Build intermediates (PyInstaller / Nuitka)
+Game/build/
+*.build/
+*.onefile-build/
+nuitka-crash-report.xml
+
+# Personal data (keep local only)
+Other/Speaker_Bio_Export_*/
+Other/Name_List_With_Title.csv
